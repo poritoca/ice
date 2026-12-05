@@ -1,0 +1,123 @@
+name: FROSTBOUND ranking
+run-name: FROSTBOUND受付 ${{ github.event.issue.number || inputs.issue_number || '導入時の回収' }}
+on:
+  issues:
+    types: [opened, reopened]
+  push:
+    paths:
+      - .github/workflows/frostbound-ranking.yml
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 処理する既存のランキングIssue番号
+        required: true
+        type: string
+permissions:
+  contents: write
+  issues: read
+jobs:
+  score:
+    if: >-
+      (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) &&
+      (github.event_name != 'issues' || github.event.issue.title == 'FROSTBOUND ランキング受付')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Prepare referee from the released game
+        shell: python
+        run: |
+          import base64, io, os, re, zipfile
+          from pathlib import Path
+          # Read only the game's developer archive from the trusted default branch.
+          candidates = []
+          for page in Path.cwd().glob('*.html'):
+              with page.open(encoding='utf-8') as f:
+                  version = re.search(r'<meta name="frostbound-build" content="v(\d+)">', f.read(8192))
+              if version and int(version[1]) >= 291:
+                  candidates.append((int(version[1]), page.name == 'index.html', page))
+          if not candidates:
+              raise SystemExit('ルートに v291 以降の配布HTMLを配置してください（index.html 可）')
+          build, _, page = max(candidates)
+          archive = re.search(r'<template id="frostbound-project" data-format="zip-base64">([^<]+)</template>', page.read_text(encoding='utf-8'))
+          if not archive:
+              raise SystemExit('開発アーカイブを含む配布ZIP内のHTMLを使用してください')
+          root = Path(os.environ['RUNNER_TEMP']) / 'frostbound-referee'
+          root.mkdir(exist_ok=True)
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(archive[1], validate=True))) as z:
+              for name in ('server.py', 'store.py', 'judge.py', 'issue_job.py'):
+                  (root/name).write_bytes(z.read('ranking-server/'+name))
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print('REFEREE_DIR='+str(root), 'GAME_HTML='+str(page.resolve()), 'GAME_BUILD='+str(build), file=env, sep='\n')
+      - name: Install WebKit
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 xvfb xauth
+      - name: Process existing or newly submitted issue
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ inputs.issue_number || '' }}
+        run: |
+          xvfb-run -a python3 - <<'PY'
+          import json, os, sys, uuid
+          from pathlib import Path
+          sys.path.insert(0, os.environ['REFEREE_DIR'])
+          from issue_job import process
+          from judge import Judge
+          from server import Ranking
+          from store import GitHub, Store
+          repo = GitHub(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'])
+          rank = Ranking(Store(repo), Judge(os.environ['GAME_HTML']), int(os.environ['GAME_BUILD']))
+          title = 'FROSTBOUND ランキング受付'
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          event_type = os.environ['GITHUB_EVENT_NAME']
+          if event_type == 'issues':
+              issues = [event['issue']]
+          elif event_type == 'workflow_dispatch':
+              number = os.environ['ISSUE_NUMBER'].strip()
+              if not number.isascii() or not number.isdecimal() or int(number) < 1:
+                  raise SystemExit('正のIssue番号を指定してください')
+              issues = [repo.api('GET', '/issues/'+str(int(number)))]
+          elif event_type == 'push':
+              # Recover recent open registrations in chronological order on installation.
+              recent = repo.api('GET', '/issues?state=open&sort=created&direction=desc&per_page=100')
+              issues = [i for i in reversed(recent) if i['title'] == title and 'pull_request' not in i]
+          else:
+              raise SystemExit('Unsupported event')
+          errors = []
+          for issue in issues:
+              number = int(issue['number'])
+              try:
+                  if issue['title'] != title or 'pull_request' in issue or issue['user'].get('type') != 'User':
+                      raise ValueError('ランキング申込Issueを指定してください')
+                  header, _, body = (issue.get('body') or '').strip().partition('\n')
+                  if header.strip() != 'FROSTBOUND/1':
+                      raise ValueError('Issueの受付本文が不足しています')
+                  data = json.loads(body)
+                  if not isinstance(data, dict):
+                      raise ValueError('申込本文はJSONオブジェクトで指定してください')
+                  if event_type == 'push' and data.get('op') != 'register':
+                      continue
+                  if data.get('account') != issue['user']['id']:
+                      raise ValueError('入力したアカウントとIssueの投稿者が一致しません')
+                  request = str(uuid.UUID(data['request']))
+                  key = f"receipts/{issue['user']['id']}/{request}.json"
+                  # v291 and v292 use identical profiles and duel rules.
+                  if rank.build == 292 and data.get('build') == 291:
+                      data['build'] = 292
+                      issue = dict(issue, body='FROSTBOUND/1\n'+json.dumps(data, ensure_ascii=False))
+                  process({'action':'opened', 'issue':issue}, rank)
+                  receipt = rank.store.transaction(lambda read: (read(key), {}))
+                  if not receipt:
+                      raise ValueError('受付票が保存されませんでした。Issue本文と判定ログを確認してください')
+                  print(f"Issue #{number}: "+('受付エラーを記録' if receipt.get('error') else '受付済み'))
+              except (ValueError, TypeError, KeyError) as e:
+                  print(f'Issue #{number}: {type(e).__name__}（申込内容を確認してください）')
+                  errors.append(number)
+          if errors:
+              raise SystemExit('処理できなかったIssue: '+', '.join(map(str, errors)))
+          PY
