@@ -1,16 +1,21 @@
 name: FROSTBOUND ranking
-run-name: FROSTBOUND受付 ${{ github.event.issue.number || inputs.issue_number || '導入時の回収' }}
+run-name: FROSTBOUND受付 ${{ github.event.issue.number || inputs.issue_number || (inputs.guest_job && 'ゲスト受付') || '導入時の回収' }}
 on:
   issues:
     types: [opened, reopened]
   push:
     paths:
       - .github/workflows/frostbound-ranking.yml
+      - index.html
   workflow_dispatch:
     inputs:
       issue_number:
         description: 処理する既存のランキングIssue番号
-        required: true
+        required: false
+        type: string
+      guest_job:
+        description: ゲームの匿名受付専用（既存Issueの手動再処理では空欄）
+        required: false
         type: string
 permissions:
   contents: write
@@ -52,6 +57,35 @@ jobs:
                   (root/name).write_bytes(z.read('ranking-server/'+name))
           with open(os.environ['GITHUB_ENV'], 'a') as env:
               print('REFEREE_DIR='+str(root), 'GAME_HTML='+str(page.resolve()), 'GAME_BUILD='+str(build), file=env, sep='\n')
+      - name: Publish the guest Worker template if missing
+        if: github.event_name == 'push'
+        shell: python
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          import base64, io, os, re, sys, zipfile
+          from pathlib import Path
+          if int(os.environ['GAME_BUILD']) < 293:
+              print('ゲスト受付テンプレートは配布版v293以降に含まれます')
+              sys.exit(0)
+          sys.path.insert(0, os.environ['REFEREE_DIR'])
+          from store import GitHub
+          repo = GitHub(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'])
+          html = Path(os.environ['GAME_HTML']).read_text(encoding='utf-8')
+          match = re.search(r'<template id="frostbound-project" data-format="zip-base64">([^<]+)</template>', html)
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(match[1], validate=True))) as archive:
+              for name in ('worker.mjs', 'wrangler.jsonc', '.dev.vars.example'):
+                  path = 'cloudflare/'+name
+                  endpoint = '/contents/'+path
+                  if repo.api('GET', endpoint+'?ref='+repo.ref, missing=True) is not None:
+                      continue
+                  data = {'message':'Install guest ranking template: '+name, 'branch':repo.branch,
+                          'content':base64.b64encode(archive.read(path)).decode('ascii')}
+                  try:
+                      repo.api('PUT', endpoint, data)
+                  except RuntimeError:
+                      if repo.api('GET', endpoint+'?ref='+repo.ref, missing=True) is None:
+                          raise
       - name: Install WebKit
         run: |
           sudo apt-get update -qq
@@ -75,6 +109,11 @@ jobs:
           title = 'FROSTBOUND ランキング受付'
           event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
           event_type = os.environ['GITHUB_EVENT_NAME']
+          if event_type == 'workflow_dispatch' and event.get('inputs', {}).get('guest_job'):
+              from issue_job import process_guest
+              process_guest(json.loads(event['inputs']['guest_job']), rank)
+              print('ゲスト申込の受付票を記録しました')
+              sys.exit(0)
           if event_type == 'issues':
               issues = [event['issue']]
           elif event_type == 'workflow_dispatch':
@@ -84,6 +123,9 @@ jobs:
               issues = [repo.api('GET', '/issues/'+str(int(number)))]
           elif event_type == 'push':
               # Recover recent open registrations in chronological order on installation.
+              if 'head_commit' in event and not any('.github/workflows/frostbound-ranking.yml' in c.get(k, []) for c in event.get('commits', []) for k in ('added', 'modified')):
+                  print('配布HTMLの更新を確認しました')
+                  sys.exit(0)
               recent = repo.api('GET', '/issues?state=open&sort=created&direction=desc&per_page=100')
               issues = [i for i in reversed(recent) if i['title'] == title and 'pull_request' not in i]
           else:
@@ -106,9 +148,9 @@ jobs:
                       raise ValueError('入力したアカウントとIssueの投稿者が一致しません')
                   request = str(uuid.UUID(data['request']))
                   key = f"receipts/{issue['user']['id']}/{request}.json"
-                  # v291 and v292 use identical profiles and duel rules.
-                  if rank.build == 292 and data.get('build') == 291:
-                      data['build'] = 292
+                  # v291-v293 use identical profiles and duel rules.
+                  if rank.build in (292, 293) and data.get('build') in range(291, rank.build):
+                      data['build'] = rank.build
                       issue = dict(issue, body='FROSTBOUND/1\n'+json.dumps(data, ensure_ascii=False))
                   process({'action':'opened', 'issue':issue}, rank)
                   receipt = rank.store.transaction(lambda read: (read(key), {}))
