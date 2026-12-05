@@ -1,0 +1,170 @@
+// Cloudflare handles admission. Only the official game running in Actions can award points.
+const api = 'https://api.github.com/repos/poritoca/ice';
+const workflow = 'frostbound-ranking.yml';
+const base = '/api/ranking/';
+const allowedOrigin = 'https://poritoca.github.io';
+const hex = /^[a-f0-9]{64}$/;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const encoder = new TextEncoder();
+const dailyLimit = 160;
+const leaseMs = 12 * 60_000;
+
+class Rejection extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+function json(value, status = 200) {
+  return Response.json(value, {status, headers: {'Cache-Control': 'no-store'}});
+}
+function reject(status, message) { throw new Rejection(status, message); }
+async function hash(value) {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+async function git(env, path, options = {}) {
+  const headers = {'User-Agent': 'Frostbound-Guest-Desk', Authorization: 'Bearer '+env.GH_TOKEN,
+    Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...options.headers};
+  return fetch(api+path, {...options, headers, redirect:'error', signal:AbortSignal.timeout(10000)});
+}
+async function publicFile(env, path) {
+  const r = await git(env, '/contents/ranking/'+path+'?ref=main', {headers:{Accept:'application/vnd.github.raw+json'}});
+  if (r.status === 404) return null;
+  if (!r.ok) reject(503, '順位表を読み込めません。受付の接続かGitHubの利用制限を確認してください。');
+  return r.json();
+}
+async function result(env, actor, ticket) {
+  const r = await publicFile(env, 'guest-receipts/'+actor+'/'+ticket+'.json');
+  if (!r) return null;
+  if (r.actor !== actor || r.ticket !== ticket) reject(502,'受付票の内容を照合できません。');
+  if (r.error) reject(r.status || 400, r.error);
+  if (r.op === 'register') return r.result;
+  if (!/^matches\/[a-f0-9]{64}\.json$/.test(r.match)) reject(502, '試合記録を確認できません。');
+  const m = await publicFile(env, r.match);
+  if (!m || m.ids[0] !== actor || m.revisions.length !== 2 || !m.revisions.every(k=>hex.test(k))) reject(502,'試合記録の確認に失敗しました。');
+  const profiles = await Promise.all(m.revisions.map(k=>publicFile(env,'fighters/'+k+'.json')));
+  if (profiles.some(p=>!p)) reject(503, '対戦者の記録を取得できません。');
+  return {...m,profiles};
+}
+async function readBody(request) {
+  if (!(request.headers.get('Content-Type')||'').toLowerCase().startsWith('application/json')) reject(415,'JSON形式で申し込んでください。');
+  const limit = 56_000;
+  if (Number(request.headers.get('Content-Length')) > limit || !request.body) reject(413,'申込のサイズを確認してください。');
+  const reader = request.body.getReader(), bytes = new Uint8Array(limit);
+  let length = 0;
+  for (;;) {
+    const {done,value} = await reader.read();
+    if (done) break;
+    if (length+value.length>limit) {await reader.cancel();reject(413,'公開データが受付上限を超えています。');}
+    bytes.set(value,length);length+=value.length;
+  }
+  try {return JSON.parse(new TextDecoder().decode(bytes.subarray(0,length)));}
+  catch {reject(400,'申込データを読み込めません。');}
+}
+function exact(obj, names) {
+  return obj && typeof obj==='object' && !Array.isArray(obj) && Object.keys(obj).length===names.length && names.every(n=>Object.hasOwn(obj,n));
+}
+function profile(p) {
+  const fields = ['schema','name','round','wins','model','double','points','cards','equipped'];
+  const int = (n,a,b)=>Number.isSafeInteger(n)&&n>=a&&n<=b;
+  const id = s=>typeof s==='string' && s.length>0 && s.length<=256;
+  if (!exact(p,fields) || p.schema!==1 || typeof p.name!=='string' || !p.name.trim() || p.name.length>32 || /[<>&"'\x00-\x1f]/.test(p.name)
+    || !int(p.round,1,100000)||!int(p.wins,0,p.round)||![1,2].includes(p.model)||typeof p.double!=='boolean'
+    || !Array.isArray(p.points)||p.points.length!==6||!p.points.every(n=>int(n,0,1e9))
+    || !Array.isArray(p.cards)||p.cards.length>p.round+(p.model===2?Math.min(p.round,5):0)||!p.cards.every(id)
+    || !Array.isArray(p.equipped)||p.equipped.length!==2
+    || !p.equipped.every(w=>exact(w,['id','level','chamber'])&&id(w.id)&&int(w.level,1,3)&&int(w.chamber,0,2))
+    || p.equipped[0].id===p.equipped[1].id) reject(400,'この戦士データの能力・装備・カードを確認してください。');
+  const data = Object.fromEntries(fields.map(k=>[k,p[k]]));
+  data.equipped=p.equipped.map(({id,level,chamber})=>({id,level,chamber}));
+  return data;
+}
+async function route(request,env) {
+  const url=new URL(request.url), path=url.pathname;
+  if (request.method==='GET' && path==='/') return json({api:url.origin+base});
+  if (!path.startsWith(base)) reject(404,'受付先が見つかりません。');
+  const action=path.slice(base.length);
+  if (request.method==='OPTIONS') return new Response(null,{status:204});
+  if (!env.GATE || !env.GH_TOKEN) reject(503,'管理者がCloudflareの受付設定とSecret GH_TOKENを完了してください。');
+  if (request.method==='GET' && action==='health') {
+    const w=await git(env,'/actions/workflows/'+workflow);
+    if (!w.ok || (await w.json()).state!=='active') reject(503,'GitHubトークン・ワークフローの稼働設定を確認してください。');
+    const y=await git(env,'/contents/.github/workflows/'+workflow+'?ref=main',{headers:{Accept:'application/vnd.github.raw+json'}});
+    if (!y.ok || !(await y.text()).includes('guest_job:')) reject(503,'mainに匿名受付対応のワークフローを配置し、トークンにContentsの読み取りを許可してください。');
+    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true});
+  }
+  if (request.method==='GET' && action==='board') return json(await publicFile(env,'index.json')||{schema:1,entries:{}});
+  const token=(request.headers.get('Authorization')||'').match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+  if (!token) reject(401,'元の戦士JSONを読み込んでください。');
+  const actor=await hash('entry:'+token);
+  if (request.method==='GET' && /^receipts\/[a-f0-9]{64}$/.test(action)) {
+    const ticket=action.slice(9);
+    const saved=await result(env,actor,ticket);
+    return saved?json(saved):json({ticket,pending:true},202);
+  }
+  if (request.method!=='POST'||!['fighters','matches'].includes(action)) reject(404,'受付先が見つかりません。');
+  const data=await readBody(request);
+  if (!Number.isSafeInteger(data?.build)||data.build<293) reject(409,'ゲームのページを再読み込みして最新版を開いてください。');
+  let job;
+  if (action==='fighters' && exact(data,['build','profile'])) job={op:'register',actor,build:data.build,profile:profile(data.profile)};
+  else if (action==='matches' && exact(data,['build','opponent','request']) && typeof data.opponent==='string' && hex.test(data.opponent) && typeof data.request==='string' && uuid.test(data.request)&&data.opponent!==actor)
+    job={op:'match',actor,build:data.build,opponent:data.opponent,request:data.request};
+  else reject(400,'申込の形式か対戦相手を確認してください。');
+  const ticket=await hash(JSON.stringify(job));
+  const completed=await result(env,actor,ticket);
+  if (completed) return json(completed);
+  const ip=request.headers.get('CF-Connecting-IP')||'unknown';
+  const day=new Date().toISOString().slice(0,10);
+  const peer=await hash(env.GH_TOKEN+'|'+day+'|'+ip);
+  const gate=env.GATE.get(env.GATE.idFromName('poritoca-ice'));
+  return gate.fetch('https://internal/submit',{method:'POST',body:JSON.stringify({job:{...job,ticket},peer})});
+}
+export default {
+  async fetch(request,env) {
+    const origin=request.headers.get('Origin');
+    if (origin && origin!==allowedOrigin) return json({error:'この配信元からの受付はできません。'},403);
+    let response;
+    try {response=await route(request,env);}
+    catch (e) {response=json({error:e.status?e.message:'受付に接続できません。同じ戦士で再確認してください。'},e.status||503);}
+    const headers=new Headers(response.headers);
+    headers.set('Vary','Origin'); headers.set('Cache-Control','no-store');
+    if (origin===allowedOrigin) headers.set('Access-Control-Allow-Origin',origin);
+    headers.set('Access-Control-Allow-Methods','GET, POST, OPTIONS');headers.set('Access-Control-Allow-Headers','Authorization, Content-Type');
+    return new Response(response.body,{status:response.status,headers});
+  }
+};
+// A single shared SQLite gate serializes reservations before making any GitHub request.
+export class SubmissionGate {
+  constructor(state,env) {
+    this.env=env;this.storage=state.storage;this.sql=state.storage.sql;
+    this.sql.exec('CREATE TABLE IF NOT EXISTS entries (k TEXT PRIMARY KEY, n INTEGER NOT NULL, expires INTEGER NOT NULL)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS expiry ON entries(expires)');
+  }
+  async fetch(request) {
+    const {job,peer}=await request.json(),now=Date.now(),ticket=job.ticket;
+    const bounded=this.storage.transactionSync(()=>{
+      this.sql.exec('DELETE FROM entries WHERE expires<=?',now);
+      const count=k=>this.sql.exec('SELECT n FROM entries WHERE k=?',k).toArray()[0]?.n||0;
+      if (count(ticket)) return 'pending';
+      const minute=Math.floor(now/60_000),day=Math.floor((now+9*3600_000)/86400_000);
+      const window='minute:'+minute+':'+peer, daily='day:'+day;
+      if (count(window)>=8 || count(daily)>=dailyLimit) return 'limit';
+      const add=(k,end)=>this.sql.exec('INSERT INTO entries(k,n,expires) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=n+1',k,end);
+      add(window,(minute+1)*60_000);add(daily,(day+1)*86400_000-9*3600_000);add(ticket,now+leaseMs);
+      return 'new';
+    });
+    if (bounded==='limit') return json({error:'受付が混み合っています。数分後または日本時間の翌日に再度お試しください。'},429);
+    if (bounded==='new') {
+      let r;
+      try {r=await git(this.env,'/actions/workflows/'+workflow+'/dispatches',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ref:'main',inputs:{guest_job:JSON.stringify(job)}})});}
+      catch {
+        this.sql.exec('DELETE FROM entries WHERE k=?',ticket);
+        return json({error:'GitHubへの送信結果をまだ確認できません。ランキング画面で再確認してください。'},503);
+      }
+      if (!r.ok) {
+        this.sql.exec('DELETE FROM entries WHERE k=?',ticket);
+        return json({error:'GitHubで判定を開始できません（HTTP '+r.status+'）。管理者は受付用ワークフローとGH_TOKENの権限・有効期限を確認してください。'},503);
+      }
+    }
+    return json({pending:true,ticket},202);
+  }
+}
