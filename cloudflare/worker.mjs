@@ -111,9 +111,23 @@ async function route(request,env) {
     const y=await git(env,'/contents/.github/workflows/'+workflow+'?ref=main',{headers:{Accept:'application/vnd.github.raw+json'}});
     checkHealthResponse(y);
     if (!(await y.text()).includes('guest_job:')) reject(503,'mainにゲスト受付対応のfrostbound-ranking.ymlを配置してください。','WORKFLOW_INPUT_MISSING');
-    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true,workerRevision:294});
+    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true,workerRevision:297});
   }
   if (request.method==='GET' && action==='board') return json(await publicFile(env,'index.json')||{schema:1,entries:{}});
+  const preview=action.match(/^preview\/([a-f0-9]{64})\/([a-f0-9]{64})$/);
+  if(request.method==='GET'&&preview){
+    const [,actor,other]=preview;
+    if(actor===other)reject(400,'別の戦士を選んでください。');
+    const day=new Date(Date.now()+9*3600000).toISOString().slice(0,10);
+    const pair=await hash([actor,other].sort().join(''));
+    const [board,played]=await Promise.all([publicFile(env,'index.json'),publicFile(env,'pairs/'+day+'/'+pair+'.json')]);
+    if(played)reject(409,'この組み合わせは本日対戦済みです。');
+    const revisions=[actor,other].map(id=>board?.entries[id]?.revision);
+    if(!revisions.every(r=>typeof r==='string'&&hex.test(r)))reject(404,'登録済みの戦士を選んでください。');
+    const profiles=await Promise.all(revisions.map(r=>publicFile(env,'fighters/'+r+'.json')));
+    if(profiles.some(p=>!p))reject(503,'登録装備を取得できません。');
+    return json({day,revisions,profiles});
+  }
   const token=(request.headers.get('Authorization')||'').match(/^Bearer ([a-f0-9]{64})$/)?.[1];
   if (!token) reject(401,'元の戦士JSONを読み込んでください。');
   const actor=await hash('entry:'+token);
@@ -127,8 +141,19 @@ async function route(request,env) {
   if (!Number.isSafeInteger(data?.build)||data.build<293) reject(409,'ゲームのページを再読み込みして最新版を開いてください。');
   let job;
   if (action==='fighters' && exact(data,['build','profile'])) job={op:'register',actor,build:data.build,profile:profile(data.profile)};
-  else if (action==='matches' && exact(data,['build','opponent','request']) && typeof data.opponent==='string' && hex.test(data.opponent) && typeof data.request==='string' && uuid.test(data.request)&&data.opponent!==actor)
+  else if (action==='matches' && (exact(data,['build','opponent','request'])||exact(data,['build','opponent','request','manual'])) && typeof data.opponent==='string' && hex.test(data.opponent) && typeof data.request==='string' && uuid.test(data.request)&&data.opponent!==actor)
+    {
     job={op:'match',actor,build:data.build,opponent:data.opponent,request:data.request};
+    if(Object.hasOwn(data,'manual')){
+      const m=data.manual;
+      if(!exact(m,['day','revisions','attempts'])||typeof m.day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(m.day)
+         ||!Array.isArray(m.revisions)||m.revisions.length!==2||!m.revisions.every(k=>typeof k==='string'&&hex.test(k))
+         ||!Array.isArray(m.attempts)||m.attempts.length<3||m.attempts.length>24
+         ||!m.attempts.every(t=>typeof t==='string'&&t.length>0&&t.length<=12000&&t.length%4===0&&/^[A-Za-z0-9+/]+$/.test(t))
+         ||m.attempts.reduce((n,t)=>n+t.length,0)>48000)reject(400,'手動戦の操作記録を確認してください。');
+      job.manual=m;
+    }
+  }
   else reject(400,'申込の形式か対戦相手を確認してください。');
   const ticket=await hash(JSON.stringify(job));
   const completed=await result(env,actor,ticket);
