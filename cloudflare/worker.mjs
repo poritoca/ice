@@ -10,12 +10,12 @@ const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
 
 class Rejection extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
 }
 function json(value, status = 200) {
-  return Response.json(value, {status, headers: {'Cache-Control': 'no-store'}});
+  return Response.json(value, {status, headers: {'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8'}});
 }
-function reject(status, message) { throw new Rejection(status, message); }
+function reject(status, message, code) { throw new Rejection(status, message, code); }
 async function hash(value) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -23,7 +23,24 @@ async function hash(value) {
 async function git(env, path, options = {}) {
   const headers = {'User-Agent': 'Frostbound-Guest-Desk', Authorization: 'Bearer '+env.GH_TOKEN,
     Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...options.headers};
-  return fetch(api+path, {...options, headers, redirect:'error', signal:AbortSignal.timeout(10000)});
+  let response;
+  try {
+    response = await fetch(api+path, {...options, headers, redirect:'manual', signal:AbortSignal.timeout(10000)});
+  } catch {
+    reject(503, '受付からGitHubに接続できません。少し待ってから再確認してください。', 'GITHUB_CONNECTION');
+  }
+  // The deployed compatibility date supports manual redirects. Never forward the bearer token.
+  if ([301,302,303,307,308].includes(response.status))
+    reject(502, 'GitHubから転送が返りました。管理者はリポジトリの所有者と名前を確認してください。', 'GITHUB_REDIRECT');
+  return response;
+}
+function checkHealthResponse(response) {
+  if (response.ok) return;
+  const status = response.status;
+  if (status === 401) reject(503,'GitHubがGH_TOKENでの認証を拒否しました。トークンの値と有効状態を確認してください。','GITHUB_401');
+  if (status === 403 || status === 429) reject(503,'GitHubがアクセスを制限しました。受付トークンの権限とAPI利用制限を確認してください。','GITHUB_'+status);
+  if (status === 404) reject(503,'GitHubで受付用ワークフローを参照できません。poritoca/iceのmainのファイルとトークンの対象リポジトリを確認してください。','GITHUB_404');
+  reject(503,'GitHubからHTTP '+status+' が返りました。少し待ってから再確認してください。','GITHUB_'+status);
 }
 async function publicFile(env, path) {
   const r = await git(env, '/contents/ranking/'+path+'?ref=main', {headers:{Accept:'application/vnd.github.raw+json'}});
@@ -83,13 +100,18 @@ async function route(request,env) {
   if (!path.startsWith(base)) reject(404,'受付先が見つかりません。');
   const action=path.slice(base.length);
   if (request.method==='OPTIONS') return new Response(null,{status:204});
-  if (!env.GATE || !env.GH_TOKEN) reject(503,'管理者がCloudflareの受付設定とSecret GH_TOKENを完了してください。');
+  if (!env.GATE) reject(503,'CloudflareのProductionにDurable ObjectのGATEを設定してください。','MISSING_GATE');
+  if (!env.GH_TOKEN) reject(503,'CloudflareのProductionにSecret GH_TOKENを設定してください。','MISSING_GH_TOKEN');
   if (request.method==='GET' && action==='health') {
     const w=await git(env,'/actions/workflows/'+workflow);
-    if (!w.ok || (await w.json()).state!=='active') reject(503,'GitHubトークン・ワークフローの稼働設定を確認してください。');
+    checkHealthResponse(w);
+    let details;
+    try {details=await w.json();} catch {reject(502,'GitHubのワークフロー情報を読み取れません。','GITHUB_RESPONSE');}
+    if (details?.state!=='active') reject(503,'GitHub ActionsでFROSTBOUND rankingワークフローを有効にしてください。','WORKFLOW_INACTIVE');
     const y=await git(env,'/contents/.github/workflows/'+workflow+'?ref=main',{headers:{Accept:'application/vnd.github.raw+json'}});
-    if (!y.ok || !(await y.text()).includes('guest_job:')) reject(503,'mainに匿名受付対応のワークフローを配置し、トークンにContentsの読み取りを許可してください。');
-    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true});
+    checkHealthResponse(y);
+    if (!(await y.text()).includes('guest_job:')) reject(503,'mainにゲスト受付対応のfrostbound-ranking.ymlを配置してください。','WORKFLOW_INPUT_MISSING');
+    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true,workerRevision:294});
   }
   if (request.method==='GET' && action==='board') return json(await publicFile(env,'index.json')||{schema:1,entries:{}});
   const token=(request.headers.get('Authorization')||'').match(/^Bearer ([a-f0-9]{64})$/)?.[1];
@@ -123,7 +145,10 @@ export default {
     if (origin && origin!==allowedOrigin) return json({error:'この配信元からの受付はできません。'},403);
     let response;
     try {response=await route(request,env);}
-    catch (e) {response=json({error:e.status?e.message:'受付に接続できません。同じ戦士で再確認してください。'},e.status||503);}
+    catch (e) {
+      response=e instanceof Rejection ? json({error:e.message,code:e.code},e.status)
+        : json({error:'受付で通信を完了できません。少し待ってから再確認してください。',code:'WORKER_ERROR'},503);
+    }
     const headers=new Headers(response.headers);
     headers.set('Vary','Origin'); headers.set('Cache-Control','no-store');
     if (origin===allowedOrigin) headers.set('Access-Control-Allow-Origin',origin);
