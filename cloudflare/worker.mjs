@@ -6,6 +6,8 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
+const build = 301;
+const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
 
@@ -53,10 +55,14 @@ async function result(env, actor, ticket) {
   if (!r) return null;
   if (r.actor !== actor || r.ticket !== ticket) reject(502,'受付票の内容を照合できません。');
   if (r.error) reject(r.status || 400, r.error);
-  if (r.op === 'register') return r.result;
+  if (['register','dailySetup','daily'].includes(r.op)) {
+    if (!r.result || typeof r.result !== 'object') reject(502,'受付票の結果を確認できません。');
+    return r.result;
+  }
+  if (r.op !== 'match') reject(502,'受付票の種別を確認できません。');
   if (!/^matches\/[a-f0-9]{64}\.json$/.test(r.match)) reject(502, '試合記録を確認できません。');
   const m = await publicFile(env, r.match);
-  if (!m || m.ids[0] !== actor || m.revisions.length !== 2 || !m.revisions.every(k=>hex.test(k))) reject(502,'試合記録の確認に失敗しました。');
+  if (!m || m.ids?.[0] !== actor || !Array.isArray(m.revisions) || m.revisions.length !== 2 || !m.revisions.every(k=>typeof k==='string' && hex.test(k))) reject(502,'試合記録の確認に失敗しました。');
   const profiles = await Promise.all(m.revisions.map(k=>publicFile(env,'fighters/'+k+'.json')));
   if (profiles.some(p=>!p)) reject(503, '対戦者の記録を取得できません。');
   return {...m,profiles};
@@ -94,6 +100,14 @@ function profile(p) {
   data.equipped=p.equipped.map(({id,level,chamber})=>({id,level,chamber}));
   return data;
 }
+function manualRecord(m) {
+  if (!exact(m,['day','revisions','attempts']) || typeof m.day!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(m.day)
+    || !Array.isArray(m.revisions) || m.revisions.length!==2 || !m.revisions.every(k=>typeof k==='string' && hex.test(k))
+    || !Array.isArray(m.attempts) || m.attempts.length<3 || m.attempts.length>24
+    || !m.attempts.every(t=>typeof t==='string' && t.length>0 && t.length<=12000 && t.length%4===0 && /^[A-Za-z0-9+/]+$/.test(t))
+    || m.attempts.reduce((n,t)=>n+t.length,0)>48000) reject(400,'手動戦の操作記録を確認してください。');
+  return {day:m.day,revisions:m.revisions,attempts:m.attempts};
+}
 async function route(request,env) {
   const url=new URL(request.url), path=url.pathname;
   if (request.method==='GET' && path==='/') return json({api:url.origin+base});
@@ -111,23 +125,21 @@ async function route(request,env) {
     const y=await git(env,'/contents/.github/workflows/'+workflow+'?ref=main',{headers:{Accept:'application/vnd.github.raw+json'}});
     checkHealthResponse(y);
     if (!(await y.text()).includes('guest_job:')) reject(503,'mainにゲスト受付対応のfrostbound-ranking.ymlを配置してください。','WORKFLOW_INPUT_MISSING');
-    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true,workerRevision:297});
+    return json({service:'frostbound-ranking',transport:'guest-actions-v1',ready:true,workerRevision:build});
   }
   if (request.method==='GET' && action==='board') return json(await publicFile(env,'index.json')||{schema:1,entries:{}});
-  const preview=action.match(/^preview\/([a-f0-9]{64})\/([a-f0-9]{64})$/);
-  if(request.method==='GET'&&preview){
-    const [,actor,other]=preview;
-    if(actor===other)reject(400,'別の戦士を選んでください。');
-    const day=new Date(Date.now()+9*3600000).toISOString().slice(0,10);
-    const pair=await hash([actor,other].sort().join(''));
-    const [board,played]=await Promise.all([publicFile(env,'index.json'),publicFile(env,'pairs/'+day+'/'+pair+'.json')]);
-    if(played)reject(409,'この組み合わせは本日対戦済みです。');
-    const revisions=[actor,other].map(id=>board?.entries[id]?.revision);
-    if(!revisions.every(r=>typeof r==='string'&&hex.test(r)))reject(404,'登録済みの戦士を選んでください。');
-    const profiles=await Promise.all(revisions.map(r=>publicFile(env,'fighters/'+r+'.json')));
-    if(profiles.some(p=>!p))reject(503,'登録装備を取得できません。');
-    return json({day,revisions,profiles});
+  if (request.method==='GET' && action==='daily-board') {
+    const day=rankingDay();
+    const board=await publicFile(env,'daily/'+day+'/board.json');
+    return json({day,entries:board?.entries || {}});
   }
+  const archivedPath=action.match(/^(fighters|matches)\/([a-f0-9]{64})$/);
+  if (request.method==='GET' && archivedPath) {
+    const saved=await publicFile(env,archivedPath[1]+'/'+archivedPath[2]+'.json');
+    if (!saved) reject(404,'公開記録が見つかりません。');
+    return json(saved);
+  }
+  if (request.method==='GET' && action.startsWith('preview/')) reject(410,'最新のゲームでランキング戦を開いてください。');
   const token=(request.headers.get('Authorization')||'').match(/^Bearer ([a-f0-9]{64})$/)?.[1];
   if (!token) reject(401,'元の戦士JSONを読み込んでください。');
   const actor=await hash('entry:'+token);
@@ -136,25 +148,31 @@ async function route(request,env) {
     const saved=await result(env,actor,ticket);
     return saved?json(saved):json({ticket,pending:true},202);
   }
-  if (request.method!=='POST'||!['fighters','matches'].includes(action)) reject(404,'受付先が見つかりません。');
+  if (request.method!=='POST' || !['fighters','matches','daily-setup','daily'].includes(action)) reject(404,'受付先が見つかりません。');
   const data=await readBody(request);
-  if (!Number.isSafeInteger(data?.build)||data.build<293) reject(409,'ゲームのページを再読み込みして最新版を開いてください。');
+  if (!Number.isSafeInteger(data?.build) || data.build<293 || data.build>build) reject(409,'ゲームのページを再読み込みして最新版を開いてください。');
   let job;
-  if (action==='fighters' && exact(data,['build','profile'])) job={op:'register',actor,build:data.build,profile:profile(data.profile)};
-  else if (action==='matches' && (exact(data,['build','opponent','request'])||exact(data,['build','opponent','request','manual'])) && typeof data.opponent==='string' && hex.test(data.opponent) && typeof data.request==='string' && uuid.test(data.request)&&data.opponent!==actor)
-    {
-    job={op:'match',actor,build:data.build,opponent:data.opponent,request:data.request};
-    if(Object.hasOwn(data,'manual')){
-      const m=data.manual;
-      if(!exact(m,['day','revisions','attempts'])||typeof m.day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(m.day)
-         ||!Array.isArray(m.revisions)||m.revisions.length!==2||!m.revisions.every(k=>typeof k==='string'&&hex.test(k))
-         ||!Array.isArray(m.attempts)||m.attempts.length<3||m.attempts.length>24
-         ||!m.attempts.every(t=>typeof t==='string'&&t.length>0&&t.length<=12000&&t.length%4===0&&/^[A-Za-z0-9+/]+$/.test(t))
-         ||m.attempts.reduce((n,t)=>n+t.length,0)>48000)reject(400,'手動戦の操作記録を確認してください。');
-      job.manual=m;
+  if (action==='fighters' && exact(data,['build','profile'])) {
+    job={op:'register',actor,build:data.build,profile:profile(data.profile)};
+  } else if (action!=='fighters' && typeof data.request==='string' && uuid.test(data.request)) {
+    if (action==='matches' && data.build<299) {
+      // A pre-upgrade client can recover its immutable receipt, but cannot open another rated series.
+      if (exact(data,['build','opponent','request']) || exact(data,['build','opponent','request','manual'])) {
+        if (typeof data.opponent!=='string' || !hex.test(data.opponent) || data.opponent===actor) reject(400,'対戦相手を確認してください。');
+        const old={op:'match',actor,build:data.build,opponent:data.opponent,request:data.request};
+        if (Object.hasOwn(data,'manual')) {manualRecord(data.manual);old.manual=data.manual;}
+        const saved=await result(env,actor,await hash(JSON.stringify(old)));
+        if (saved) return json(saved);
+      }
+      reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
+    // Keep v299 tickets byte-identical. The official server checks stored reservations and the day's course.
+    if (data.build!==build && data.build!==299) reject(409,'最新のゲームから申し込んでください。');
+    if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
+    if (action==='daily-setup' && exact(data,['build','request'])) job={op:'dailySetup',actor,build:data.build,request:data.request};
+    if (action==='daily' && exact(data,['build','request','manual'])) job={op:'daily',actor,build:data.build,request:data.request,manual:manualRecord(data.manual)};
   }
-  else reject(400,'申込の形式か対戦相手を確認してください。');
+  if (!job) reject(400,'申込の形式を確認してください。');
   const ticket=await hash(JSON.stringify(job));
   const completed=await result(env,actor,ticket);
   if (completed) return json(completed);
@@ -207,9 +225,10 @@ export class SubmissionGate {
       try {r=await git(this.env,'/actions/workflows/'+workflow+'/dispatches',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({ref:'main',inputs:{guest_job:JSON.stringify(job)}})});}
       catch {
-        this.sql.exec('DELETE FROM entries WHERE k=?',ticket);
-        return json({error:'GitHubへの送信結果をまだ確認できません。ランキング画面で再確認してください。'},503);
+        // Dispatch may have reached Actions. Preserve the lease and return a pollable ticket.
+        return json({pending:true,ticket},202);
       }
+      if (r.status>=500) return json({pending:true,ticket},202);
       if (!r.ok) {
         this.sql.exec('DELETE FROM entries WHERE k=?',ticket);
         return json({error:'GitHubで判定を開始できません（HTTP '+r.status+'）。管理者は受付用ワークフローとGH_TOKENの権限・有効期限を確認してください。'},503);
