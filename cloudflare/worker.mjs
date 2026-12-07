@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 301;
+const build = 303;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
@@ -166,8 +166,8 @@ async function route(request,env) {
       }
       reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
-    // Keep v299 tickets byte-identical. The official server checks stored reservations and the day's course.
-    if (data.build!==build && data.build!==299) reject(409,'最新のゲームから申し込んでください。');
+    // Keep v299 and v301 tickets byte-identical. The official server checks stored reservations and the day's course.
+    if (![299, 301, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
     if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
     if (action==='daily-setup' && exact(data,['build','request'])) job={op:'dailySetup',actor,build:data.build,request:data.request};
     if (action==='daily' && exact(data,['build','request','manual'])) job={op:'daily',actor,build:data.build,request:data.request,manual:manualRecord(data.manual)};
