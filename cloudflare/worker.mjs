@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 375;
+const build = 379;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
