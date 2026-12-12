@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 360;
+const build = 375;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
@@ -55,14 +55,14 @@ async function result(env, actor, ticket) {
   if (!r) return null;
   if (r.actor !== actor || r.ticket !== ticket) reject(502,'受付票の内容を照合できません。');
   if (r.error) reject(r.status || 400, r.error);
-  if (['register','dailySetup','daily'].includes(r.op)) {
+  if (['register','dailySetup','daily','watchSetup'].includes(r.op)) {
     if (!r.result || typeof r.result !== 'object') reject(502,'受付票の結果を確認できません。');
     return r.result;
   }
-  if (r.op !== 'match') reject(502,'受付票の種別を確認できません。');
+  if (!['match','watchPlay'].includes(r.op)) reject(502,'受付票の種別を確認できません。');
   if (!/^matches\/[a-f0-9]{64}\.json$/.test(r.match)) reject(502, '試合記録を確認できません。');
   const m = await publicFile(env, r.match);
-  if (!m || m.ids?.[0] !== actor || !Array.isArray(m.revisions) || m.revisions.length !== 2 || !m.revisions.every(k=>typeof k==='string' && hex.test(k))) reject(502,'試合記録の確認に失敗しました。');
+  if (!m || (r.op==='watchPlay'?(m.viewer!==actor&&!m.publicShow)||m.kind!=='watch':m.ids?.[0]!==actor) || !Array.isArray(m.revisions) || m.revisions.length !== 2 || !m.revisions.every(k=>typeof k==='string' && hex.test(k))) reject(502,'試合記録の確認に失敗しました。');
   const profiles = await Promise.all(m.revisions.map(k=>publicFile(env,'fighters/'+k+'.json')));
   if (profiles.some(p=>!p)) reject(503, '対戦者の記録を取得できません。');
   return {...m,profiles};
@@ -85,10 +85,15 @@ async function readBody(request) {
 function exact(obj, names) {
   return obj && typeof obj==='object' && !Array.isArray(obj) && Object.keys(obj).length===names.length && names.every(n=>Object.hasOwn(obj,n));
 }
-function profile(p) {
+function profile(p, rules) {
   const fields = ['schema','name','round','wins','model','double','points','cards','equipped'];
   const int = (n,a,b)=>Number.isSafeInteger(n)&&n>=a&&n<=b;
   const id = s=>typeof s==='string' && s.length>0 && s.length<=256;
+  if (p && Object.hasOwn(p,'armor')) {
+    const a=p.armor, slots=['helm','chest','legs'];
+    if (!exact(a,['v',...slots]) || a.v!==(slots.some(k=>a[k]>=4294967296)?2:1) || a.v===2&&rules<363 || !slots.every(k=>int(a[k],0,12884901887)&&(a[k]===0||a[k]%4294967296!==0)) || !slots.some(k=>a[k]>0)) reject(400,'外装のデータを確認してください。');
+    fields.push('armor');
+  }
   if (!exact(p,fields) || p.schema!==1 || typeof p.name!=='string' || !p.name.trim() || p.name.length>32 || /[<>&"'\x00-\x1f]/.test(p.name)
     || !int(p.round,1,100000)||!int(p.wins,0,p.round)||![1,2].includes(p.model)||typeof p.double!=='boolean'
     || !Array.isArray(p.points)||p.points.length!==6||!p.points.every(n=>int(n,0,1e9))
@@ -148,12 +153,12 @@ async function route(request,env) {
     const saved=await result(env,actor,ticket);
     return saved?json(saved):json({ticket,pending:true},202);
   }
-  if (request.method!=='POST' || !['fighters','matches','daily-setup','daily'].includes(action)) reject(404,'受付先が見つかりません。');
+  if (request.method!=='POST' || !['fighters','matches','daily-setup','daily','watch-setup','watch-play'].includes(action)) reject(404,'受付先が見つかりません。');
   const data=await readBody(request);
   if (!Number.isSafeInteger(data?.build) || data.build<293 || data.build>build) reject(409,'ゲームのページを再読み込みして最新版を開いてください。');
   let job;
   if (action==='fighters' && exact(data,['build','profile'])) {
-    job={op:'register',actor,build:data.build,profile:profile(data.profile)};
+    job={op:'register',actor,build:data.build,profile:profile(data.profile,data.build)};
   } else if (action!=='fighters' && typeof data.request==='string' && uuid.test(data.request)) {
     if (action==='matches' && data.build<299) {
       // A pre-upgrade client can recover its immutable receipt, but cannot open another rated series.
@@ -167,8 +172,12 @@ async function route(request,env) {
       reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
     // Keep v299, v301, v303, v339 and v340 tickets byte-identical. The official server checks stored reservations and the day's course.
-    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
+    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
     if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
+    if (action==='watch-setup' && data.build>=362 && exact(data,['build','request'])) job={op:'watchSetup',actor,build:data.build,request:data.request};
+    if (action==='watch-play' && data.build>=362 && exact(data,['build','request','fixture','side','stake'])
+        && typeof data.fixture==='string' && hex.test(data.fixture) && [0,1].includes(data.side) && [0,5,10,20].includes(data.stake))
+      job={op:'watchPlay',actor,build:data.build,request:data.request,fixture:data.fixture,side:data.side,stake:data.stake};
     if (action==='daily-setup' && exact(data,['build','request'])) job={op:'dailySetup',actor,build:data.build,request:data.request};
     if (action==='daily' && exact(data,['build','request','manual'])) job={op:'daily',actor,build:data.build,request:data.request,manual:manualRecord(data.manual)};
   }
