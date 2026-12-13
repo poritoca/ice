@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 379;
+const build = 398;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
@@ -85,19 +85,89 @@ async function readBody(request) {
 function exact(obj, names) {
   return obj && typeof obj==='object' && !Array.isArray(obj) && Object.keys(obj).length===names.length && names.every(n=>Object.hasOwn(obj,n));
 }
+// Each spent pick names the credited opponent and the 60 Hz tick of their fall.
+// The next draft consumes tickets in order. Legacy fighters have no ledger.
+function koPickCount(rows,round){
+ if(rows===undefined)return 0;
+ if(!Array.isArray(rows)||!rows.length||rows.length>=round)return -1;
+ let total=0,previousRound=0;
+ for(const row of rows){
+  if(!Array.isArray(row)||row.length!==2)return -1;
+  const [source,events]=row;
+  if(!Number.isSafeInteger(source)||source<=previousRound||source>=round||!Array.isArray(events)||!events.length)return -1;
+  const last=[-100,-100,-100,-100];let previousTick=-1;
+  for(const event of events){
+   if(!Number.isSafeInteger(event)||event<1||event>5460*4+3)return -1;
+   const victim=event%4,tick=Math.floor(event/4);
+   if(!victim||tick<previousTick||tick-last[victim]<50)return -1;
+   previousTick=last[victim]=tick;
+  }
+  previousRound=source;total+=events.length;
+ }
+ return total;
+}
 function profile(p, rules) {
   const fields = ['schema','name','round','wins','model','double','points','cards','equipped'];
   const int = (n,a,b)=>Number.isSafeInteger(n)&&n>=a&&n<=b;
   const id = s=>typeof s==='string' && s.length>0 && s.length<=256;
+  function validLook(l){
+    const plain=exact(l,['v','seed'])&&l.v===1&&rules>=387;
+    const lit=exact(l,['v','seed','shape'])&&l.v===2&&rules>=388&&['classic','crest'].includes(l.shape);
+    return (plain||lit)&&int(l.seed,1,4294967295);
+  }
+  for(const [slot,minimum] of [['buckler',393],['girdle',394]]){
+    const key=slot+'Form';if(!p||!Object.hasOwn(p,key))continue;
+    if(rules<minimum||!p.fieldGear?.[slot]||!int(p[key],0,3))reject(400,'装具の意匠を確認してください。');
+    fields.push(key);
+  }
+  for(const [slot,minimum] of [['chest',391],['legs',392],['buckler',393],['girdle',394]]){
+    const key=slot+'Skin';if(!p||!Object.hasOwn(p,key))continue;
+    const skin=p[key],shaped=skin&&Object.hasOwn(skin,'form');
+    const gear=slot==='buckler'||slot==='girdle'?p.fieldGear:p.armor;
+    if(rules<minimum||!gear?.[slot]||!exact(skin,shaped?['seed','form']:['seed'])||
+       !int(skin.seed,1,12884901887)||skin.seed%4294967296===0||shaped&&!int(skin.form,0,3))
+      reject(400,'防具の着替え情報を確認してください。');
+    fields.push(key);
+  }
+  if(p&&Object.hasOwn(p,'helmSkin')){
+    const skin=p.helmSkin,design=skin&&Object.hasOwn(skin,'look');
+    if(rules<389||!p.armor?.helm||!exact(skin,design?['seed','look']:['seed'])||
+       !int(skin.seed,1,12884901887)||skin.seed%4294967296===0||design&&!validLook(skin.look))
+      reject(400,'兜の着替え情報を確認してください。');
+    fields.push('helmSkin');
+  }
+  if(p&&Object.hasOwn(p,'fieldGear')){
+    const kit=p.fieldGear,slots=['gauntlet','boots','buckler','pauldron','girdle','mantle'];
+    if(rules>=396)slots.push('ring','pendant','earring');
+    if(rules<384||!kit||typeof kit!=='object'||Array.isArray(kit)||!Object.keys(kit).length||
+       !Object.entries(kit).every(([key,n])=>slots.includes(key)&&int(n,1,12884901887)&&n%4294967296!==0))
+      reject(400,'新装具の部位・品質を確認してください。');
+    fields.push('fieldGear');
+  }
+  const bonus=koPickCount(p?.koPicks,p?.round);
+  if(bonus<0||bonus&&rules<383)reject(400,'撃破報酬の記録を確認してください。');
+  if(bonus)fields.push('koPicks');
+  if(p?.fieldGear&&Object.keys(p.fieldGear).length+['helm','chest','legs'].filter(k=>p.armor?.[k]).length>
+      bonus+p.round+(p.model===2?Math.min(p.round,5):0))reject(400,'防具の部位数が育成の選択枠を超えています。');
   if (p && Object.hasOwn(p,'armor')) {
     const a=p.armor, slots=['helm','chest','legs'];
-    if (!exact(a,['v',...slots]) || a.v!==(slots.some(k=>a[k]>=4294967296)?2:1) || a.v===2&&rules<363 || !slots.every(k=>int(a[k],0,12884901887)&&(a[k]===0||a[k]%4294967296!==0)) || !slots.some(k=>a[k]>0)) reject(400,'外装のデータを確認してください。');
+    const design=a&&Object.hasOwn(a,'helmLook');
+    if(design){
+     if(!(a.helm>0)||!validLook(a.helmLook))reject(400,'兜の意匠を確認してください。');
+    }
+    const keys=['v',...slots];if(design)keys.push('helmLook');
+    for(const [slot,minimum] of [['chest',390],['legs',392]]){
+     const key=slot+'Form';if(!a||!Object.hasOwn(a,key))continue;
+     if(rules<minimum||!a[slot]||!int(a[key],0,3))reject(400,'防具の意匠を確認してください。');
+     keys.push(key);
+    }
+    if (!exact(a,keys) || a.v!==(slots.some(k=>a[k]>=4294967296)?2:1) || a.v===2&&rules<363 || !slots.every(k=>int(a[k],0,12884901887)&&(a[k]===0||a[k]%4294967296!==0)) || !slots.some(k=>a[k]>0)) reject(400,'外装のデータを確認してください。');
     fields.push('armor');
   }
   if (!exact(p,fields) || p.schema!==1 || typeof p.name!=='string' || !p.name.trim() || p.name.length>32 || /[<>&"'\x00-\x1f]/.test(p.name)
     || !int(p.round,1,100000)||!int(p.wins,0,p.round)||![1,2].includes(p.model)||typeof p.double!=='boolean'
     || !Array.isArray(p.points)||p.points.length!==6||!p.points.every(n=>int(n,0,1e9))
-    || !Array.isArray(p.cards)||p.cards.length>p.round+(p.model===2?Math.min(p.round,5):0)||!p.cards.every(id)
+    || !Array.isArray(p.cards)||p.cards.length>bonus+p.round+(p.model===2?Math.min(p.round,5):0)||!p.cards.every(id)
     || !Array.isArray(p.equipped)||p.equipped.length!==2
     || !p.equipped.every(w=>exact(w,['id','level','chamber'])&&id(w.id)&&int(w.level,1,3)&&int(w.chamber,0,2))
     || p.equipped[0].id===p.equipped[1].id) reject(400,'この戦士データの能力・装備・カードを確認してください。');
@@ -172,7 +242,7 @@ async function route(request,env) {
       reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
     // Keep v299, v301, v303, v339 and v340 tickets byte-identical. The official server checks stored reservations and the day's course.
-    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
+    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
     if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
     if (action==='watch-setup' && data.build>=362 && exact(data,['build','request'])) job={op:'watchSetup',actor,build:data.build,request:data.request};
     if (action==='watch-play' && data.build>=362 && exact(data,['build','request','fixture','side','stake'])
