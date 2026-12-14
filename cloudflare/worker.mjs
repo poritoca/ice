@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 399;
+const build = 411;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
@@ -169,8 +169,17 @@ function profile(p, rules) {
     || !Array.isArray(p.points)||p.points.length!==6||!p.points.every(n=>int(n,0,1e9))
     || !Array.isArray(p.cards)||p.cards.length>bonus+p.round+(p.model===2?Math.min(p.round,5):0)||!p.cards.every(id)
     || !Array.isArray(p.equipped)||p.equipped.length!==2
-    || !p.equipped.every(w=>exact(w,['id','level','chamber'])&&id(w.id)&&int(w.level,1,3)&&int(w.chamber,0,2))
+    || !p.equipped.every(w=>exact(w,['id','level','chamber'])&&id(w.id)&&!['ratTrail','skyAwl','hiveSalvo','hushDart','mimicFuse','buoyBell'].includes(w.id)&&int(w.level,1,3)&&int(w.chamber,0,2))
     || p.equipped[0].id===p.equipped[1].id) reject(400,'この戦士データの能力・装備・カードを確認してください。');
+  if(rules<411&&p.cards.includes('spareShield'))reject(400,'置き盾には公式411以降が必要です。');
+  if(rules<409&&p.cards.includes('soundingRim'))reject(400,'打音の盾縁には公式409以降が必要です。');
+  if(rules<407&&p.cards.includes('iceShoulder'))reject(400,'氷割りの肩当てには公式407以降が必要です。');
+  if(rules<406&&p.cards.includes('stairPulley'))reject(400,'踊り場の滑車には公式406以降が必要です。');
+  if(rules<405&&p.cards.some(id=>id==='landingIce'||id==='catchTray'))reject(400,'帰路の霜・受け皿には公式405以降が必要です。');
+  if(rules<404&&p.cards.includes('heelChisel'))reject(400,'氷砕きの踵には公式404以降が必要です。');
+  if(rules<403&&p.cards.includes('eaveBell'))reject(400,'雪庇の落氷には公式403以降が必要です。');
+  if(rules<402&&p.cards.some(c=>c==='landingAnchor'||c==='coverBreath'))reject(400,'この育成カードには公式402以降が必要です。');
+  if(rules<401&&p.cards.includes('ferryFrost'))reject(400,'渡り氷には公式401以降が必要です。');
   const data = Object.fromEntries(fields.map(k=>[k,p[k]]));
   data.equipped=p.equipped.map(({id,level,chamber})=>({id,level,chamber}));
   return data;
@@ -242,7 +251,7 @@ async function route(request,env) {
       reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
     // Keep v299, v301, v303, v339 and v340 tickets byte-identical. The official server checks stored reservations and the day's course.
-    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
+    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
     if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
     if (action==='watch-setup' && data.build>=362 && exact(data,['build','request'])) job={op:'watchSetup',actor,build:data.build,request:data.request};
     if (action==='watch-play' && data.build>=362 && exact(data,['build','request','fixture','side','stake'])
