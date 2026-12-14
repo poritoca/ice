@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 411;
+const build = 415;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
@@ -251,8 +251,13 @@ async function route(request,env) {
       reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
     // Keep v299, v301, v303, v339 and v340 tickets byte-identical. The official server checks stored reservations and the day's course.
-    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
+    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
     if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
+    if (action==='matches' && data.build>=413 && data.arena==='platform' && exact(data,['build','request','arena'])) job={op:'match',actor,build:data.build,request:data.request,arena:data.arena};
+    if (action==='matches' && data.build>=414 && Number.isInteger(data.stocks) && data.stocks>=0 && data.stocks<=9
+        && (exact(data,['build','request','stocks']) || (data.arena==='platform' && exact(data,['build','request','stocks','arena'])))) {
+      job={op:'match',actor,build:data.build,request:data.request,...(data.arena?{arena:data.arena}:{}),stocks:data.stocks};
+    }
     if (action==='watch-setup' && data.build>=362 && exact(data,['build','request'])) job={op:'watchSetup',actor,build:data.build,request:data.request};
     if (action==='watch-play' && data.build>=362 && exact(data,['build','request','fixture','side','stake'])
         && typeof data.fixture==='string' && hex.test(data.fixture) && [0,1].includes(data.side) && [0,5,10,20].includes(data.stake))
