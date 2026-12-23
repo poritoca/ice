@@ -6,7 +6,7 @@ const allowedOrigin = 'https://poritoca.github.io';
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const encoder = new TextEncoder();
-const build = 448;
+const build = 449;
 const rankingDay = () => new Date(Date.now()+9*3600_000).toISOString().slice(0,10);
 const dailyLimit = 160;
 const leaseMs = 12 * 60_000;
@@ -178,6 +178,10 @@ function profile(p, rules) {
   const extra=p?carry504(p):0;
   if(extra<0||p&&Object.hasOwn(p,'kept504')&&(rules<448||p.model!==2||p.buildSchema490!==1))reject(400,'再育成の引継ぎ内容を確認してください。');
   const fields = ['schema','name','round','wins','model','double','points','cards','equipped'];
+  if(p&&Object.hasOwn(p,'special536')){
+   if(rules<449||!['jet','sub','ship','plow','giant'].includes(p.special536))reject(400,'特殊戦闘の設定には公式449以降が必要です。');
+   fields.push('special536');
+  }
   const style=buildStyle490(p);
   if(!validBuildSpecialization490(p)||style!=='legacy'&&rules<437)reject(400,'育成方針と装備・カード報酬の記録を確認してください。');
   if(style!=='legacy')fields.push('buildSchema490','buildStyle490');
@@ -341,7 +345,7 @@ async function route(request,env) {
       reject(409,'最新のゲームから自動マッチングを開始してください。');
     }
     // Keep v299, v301, v303, v339 and v340 tickets byte-identical. The official server checks stored reservations and the day's course.
-    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
+    if (![299, 301, 303, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, build].includes(data.build)) reject(409,'最新のゲームから申し込んでください。');
     if (action==='matches' && exact(data,['build','request'])) job={op:'match',actor,build:data.build,request:data.request};
     if (action==='matches' && data.build>=413 && data.arena==='platform' && exact(data,['build','request','arena'])) job={op:'match',actor,build:data.build,request:data.request,arena:data.arena};
     if (action==='matches' && data.build>=414 && Number.isInteger(data.stocks) && data.stocks>=0 && data.stocks<=(data.build>=416?10:9)
